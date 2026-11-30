@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(_HERE, "vendor"))
 sys.path.insert(0, _HERE)
 
 import makefun_bars  # noqa: E402
-from strategy import ScalpStrategy  # noqa: E402
+from strategy import RegimeStrategy  # noqa: E402
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
 
     def on_hello(state):
         nonlocal strategy
-        strategy = ScalpStrategy(state.hello)
+        strategy = RegimeStrategy(state.hello)
 
     def on_batch(state, batch):
         return strategy.on_batch(state, batch)

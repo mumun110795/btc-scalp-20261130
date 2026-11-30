@@ -1,207 +1,112 @@
-"""Incremental technical indicators for 1-minute bars.
+"""Market reading for 1-minute bars: returns, noise and drift.
 
-Every indicator here is a small stateful calculator fed one closed bar at a
-time, in order. Nothing reads the clock, the environment or a random source:
-the same bar sequence always produces the same values, bit for bit.
+The v2 engine thinks in bar-to-bar returns, not in price levels. This
+module keeps exactly what it reads:
 
-Prices are handled as floats derived from the bars' integer raw prices. The
-absolute scale cancels out of every ratio we compute, so no scale conversion
-is needed inside this module.
+- the latest 1-bar return and a short history of returns, in basis
+  points of the previous close;
+- "noise": the mean absolute 1-bar return over the last `noise_window`
+  bars — how much the market is actually moving right now;
+- "drift": the summed return over the last `drift_fast` and `drift_slow`
+  bars — whether that movement has a direction, and how strong it is.
+
+Everything is a deterministic function of the bars fed in, in order:
+no clock, no environment, no randomness. Prices are floats derived from
+the bars' integer raw prices; every quantity here is a ratio, so the
+absolute scale cancels out.
 """
 
 from collections import deque
 
 
-class Ema:
-    """Exponential moving average, seeded with the first value it sees."""
+class MarketRead:
+    """Feeds one closed bar at a time and maintains the return statistics."""
 
-    def __init__(self, period):
-        self.period = period
-        self.k = 2.0 / (period + 1.0)
-        self.value = None
-
-    def update(self, x):
-        if self.value is None:
-            self.value = float(x)
-        else:
-            self.value += self.k * (x - self.value)
-        return self.value
-
-
-class Rsi:
-    """Wilder's RSI: average gains/losses smoothed with alpha = 1/period."""
-
-    def __init__(self, period=14):
-        self.period = period
-        self.prev_close = None
-        self.avg_gain = None
-        self.avg_loss = None
-        self.value = None
-
-    def update(self, close):
-        if self.prev_close is None:
-            self.prev_close = close
-            return None
-        change = close - self.prev_close
-        self.prev_close = close
-        gain = change if change > 0.0 else 0.0
-        loss = -change if change < 0.0 else 0.0
-        if self.avg_gain is None:
-            self.avg_gain = gain
-            self.avg_loss = loss
-        else:
-            p = self.period
-            self.avg_gain = (self.avg_gain * (p - 1) + gain) / p
-            self.avg_loss = (self.avg_loss * (p - 1) + loss) / p
-        if self.avg_loss == 0.0:
-            self.value = 100.0 if self.avg_gain > 0.0 else 50.0
-        else:
-            rs = self.avg_gain / self.avg_loss
-            self.value = 100.0 - 100.0 / (1.0 + rs)
-        return self.value
-
-
-class Bollinger:
-    """Bollinger bands over the last `period` closes, population deviation."""
-
-    def __init__(self, period=20, mult=2.0):
-        self.period = period
-        self.mult = mult
-        self.window = deque(maxlen=period)
-        self.mid = None
-        self.upper = None
-        self.lower = None
-        self.bandwidth = None  # (upper - lower) / mid
-
-    def update(self, close):
-        self.window.append(close)
-        if len(self.window) < self.period:
-            return None
-        n = self.period
-        mean = sum(self.window) / n
-        var = sum((x - mean) ** 2 for x in self.window) / n
-        sd = var ** 0.5
-        self.mid = mean
-        self.upper = mean + self.mult * sd
-        self.lower = mean - self.mult * sd
-        self.bandwidth = (self.upper - self.lower) / mean if mean else 0.0
-        return self.bandwidth
-
-
-class Atr:
-    """Wilder's average true range over OHLC bars."""
-
-    def __init__(self, period=14):
-        self.period = period
-        self.prev_close = None
-        self.value = None
-
-    def update(self, high, low, close):
-        if self.prev_close is None:
-            tr = high - low
-        else:
-            tr = max(
-                high - low,
-                abs(high - self.prev_close),
-                abs(low - self.prev_close),
-            )
-        self.prev_close = close
-        if self.value is None:
-            self.value = tr
-        else:
-            p = self.period
-            self.value = (self.value * (p - 1) + tr) / p
-        return self.value
-
-
-class MeanRange:
-    """Simple mean of the last `period` bar ranges (high - low)."""
-
-    def __init__(self, period=20):
-        self.window = deque(maxlen=period)
-        self.value = None
-
-    def update(self, high, low):
-        self.window.append(high - low)
-        if len(self.window) < self.window.maxlen:
-            return None
-        self.value = sum(self.window) / len(self.window)
-        return self.value
-
-
-def percentile(sorted_values, q):
-    """The q-quantile (0..1) of an already-sorted sequence, nearest-rank."""
-    if not sorted_values:
-        return None
-    idx = int(q * len(sorted_values))
-    if idx >= len(sorted_values):
-        idx = len(sorted_values) - 1
-    return sorted_values[idx]
-
-
-class IndicatorEngine:
-    """Feeds bars through every indicator the strategy reads.
-
-    One instance per run. `update` is called once per new bar of the traded
-    symbol, in batch order, whether or not the strategy trades that bar.
-    """
-
-    def __init__(self, bandwidth_history=120):
-        self.ema_fast = Ema(8)
-        self.ema_slow = Ema(21)
-        self.rsi = Rsi(14)
-        self.bollinger = Bollinger(20, 2.0)
-        self.atr = Atr(14)
-        self.mean_range = MeanRange(20)
-        self.bandwidths = deque(maxlen=bandwidth_history)
+    def __init__(self, noise_window=20, drift_fast=10, drift_slow=30, drift_leg=60,
+                 drift_trend=90, range_window=60, history=128):
+        self.noise_window = noise_window
+        self.drift_fast_len = drift_fast
+        self.drift_slow_len = drift_slow
+        self.drift_leg_len = drift_leg
+        self.drift_trend_len = drift_trend
+        self.range_window = range_window
+        self.rets = deque(maxlen=history)  # 1-bar returns, bps, oldest first
+        self.ranges = deque(maxlen=range_window)  # bar ranges, bps, oldest first
         self.bars_seen = 0
-        # Latest raw values, kept for the strategy's convenience.
-        self.prev_close = None
-        self.close = None
         self.open = None
-        self.high = None
-        self.low = None
-        self.prev_ema_gap = None  # ema_fast - ema_slow one bar ago
+        self.close = None
+        self.prev_close = None
+        self.last_ret = None  # latest 1-bar return, bps
 
     def update(self, open_, high, low, close):
-        self.prev_close = self.close
         self.open = open_
-        self.high = high
-        self.low = low
+        self.prev_close = self.close
         self.close = close
-        if self.ema_fast.value is not None and self.ema_slow.value is not None:
-            self.prev_ema_gap = self.ema_fast.value - self.ema_slow.value
-        self.ema_fast.update(close)
-        self.ema_slow.update(close)
-        self.rsi.update(close)
-        bw = self.bollinger.update(close)
-        if bw is not None:
-            self.bandwidths.append(bw)
-        self.atr.update(high, low, close)
-        self.mean_range.update(high, low)
+        if self.prev_close:
+            self.last_ret = (close / self.prev_close - 1.0) * 10000.0
+            self.rets.append(self.last_ret)
+        if close > 0:
+            self.ranges.append((high - low) / close * 10000.0)
         self.bars_seen += 1
 
     @property
-    def ema_gap(self):
-        """ema_fast - ema_slow at the latest close (None until both exist)."""
-        if self.ema_fast.value is None or self.ema_slow.value is None:
+    def median_range(self):
+        """Median bar range (high-low) over the range window, in bps.
+
+        How much bars actually traded inside themselves recently, as
+        opposed to gapping between closes: the gauge that separates a
+        live market from a frozen one prodded by occasional prints.
+        """
+        if len(self.ranges) < self.range_window:
             return None
-        return self.ema_fast.value - self.ema_slow.value
+        ordered = sorted(self.ranges)
+        mid = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[mid]
+        return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+    def _window(self, n):
+        """The last n returns, or None while fewer than n exist."""
+        if len(self.rets) < n:
+            return None
+        return list(self.rets)[-n:]
 
     @property
-    def uptrend(self):
-        gap = self.ema_gap
-        return gap is not None and gap > 0.0
+    def noise(self):
+        """Mean absolute 1-bar return over the noise window, in bps."""
+        w = self._window(self.noise_window)
+        if w is None:
+            return None
+        return sum(abs(r) for r in w) / len(w)
 
     @property
-    def atr_fraction(self):
-        """ATR as a fraction of the latest close (None before any bar)."""
-        if self.atr.value is None or not self.close:
+    def drift_fast(self):
+        """Summed return over the fast drift window, in bps."""
+        w = self._window(self.drift_fast_len)
+        if w is None:
             return None
-        return self.atr.value / self.close
+        return sum(w)
 
-    def bandwidth_quartile(self, q=0.25):
-        """The q-quantile of the recent bandwidth history, or None."""
-        if len(self.bandwidths) < 40:
+    @property
+    def drift_slow(self):
+        """Summed return over the slow drift window, in bps."""
+        w = self._window(self.drift_slow_len)
+        if w is None:
             return None
-        return percentile(sorted(self.bandwidths), q)
+        return sum(w)
+
+    @property
+    def drift_leg(self):
+        """Summed return over the leg window (60 bars), in bps."""
+        w = self._window(self.drift_leg_len)
+        if w is None:
+            return None
+        return sum(w)
+
+    @property
+    def drift_trend(self):
+        """Summed return over the trend window (90 bars), in bps."""
+        w = self._window(self.drift_trend_len)
+        if w is None:
+            return None
+        return sum(w)
